@@ -38,7 +38,21 @@ actor CaptureControl {
     public var onFailure: ((String) -> Void)?
     public var onFatal: ((String) -> Void)?
     public var onHealth: ((CaptureHealthSnapshot) -> Void)?
-    public init() {}
+    private let silenceMonitor: RecordingSilenceMonitor?
+    public var onSilenceChanged: (() -> Void)?
+    public var silenceState: RecordingSilenceState { silenceMonitor?.phase ?? .listening }
+
+    public init(silenceStop: SilenceStopSettings? = nil) {
+        silenceMonitor = silenceStop.flatMap { $0.enabled ? RecordingSilenceMonitor(settings: $0) : nil }
+    }
+
+    public func keepRecording() {
+        silenceMonitor?.keepRecording(at: elapsed)
+        onSilenceChanged?()
+    }
+
+    public func claimSilenceExpiry() -> Bool { silenceMonitor?.claimExpiry(at: elapsed) == true }
+
 
     private func enqueue(_ operation: @escaping @CaptureControl @Sendable (CaptureWorker) -> Void) {
         let worker = worker
@@ -50,7 +64,15 @@ actor CaptureControl {
     }
     private func configureCallbacks() {
         acceptsUpdates = true
+        let monitor = silenceMonitor
         enqueue { [weak self] worker in
+            worker.silenceMonitor = monitor
+            worker.onSilenceChanged = { [weak self] in
+                Task { @MainActor in
+                    guard let self, self.acceptsUpdates else { return }
+                    self.onSilenceChanged?()
+                }
+            }
             worker.onLevels = { [weak self] mic, computer in
                 Task { @MainActor in guard let self, self.acceptsUpdates, self.metersEnabled else { return }; self.onLevels?(mic, computer) }
             }
@@ -80,8 +102,21 @@ actor CaptureControl {
         do { try await perform { try await $0.startCheck(folder: folder, target: target, microphoneID: microphoneID) }; await readState() }
         catch { acceptsUpdates = false; throw error }
     }
-    public func pause() { enqueue { $0.pause() } }
-    public func resume() { enqueue { $0.resume() } }
+    public func pause() {
+        silenceMonitor?.setPaused(true, at: elapsed)
+        onSilenceChanged?()
+        enqueue { $0.pause() }
+    }
+    public func resume() {
+        silenceMonitor?.setPaused(false, at: elapsed)
+        enqueue { $0.resume() }
+    }
+    public func discard() async {
+        acceptsUpdates = false
+        // Discard still removes earlier packets if the disk writer reported a failure.
+        _ = try? await perform { try await $0.stop(discarding: true) }
+        await readState()
+    }
     public func stop() async throws -> [CaptureEvent] {
         acceptsUpdates = false
         do { let events = try await perform { try await $0.stop() }; await readState(); return events }

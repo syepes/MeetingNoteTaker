@@ -28,6 +28,8 @@ final class CaptureWriter: @unchecked Sendable {
     var failure: Error?
     var lastSync: Double = 0
     var batches: [AudioSource: Data] = [:]
+    var silenceMonitor: RecordingSilenceMonitor?
+    var onSilenceChanged: (@Sendable () -> Void)?
     var metersEnabled = false
     var lastMeterUpdate: Double = 0
     var meterPeaks: [Float] = [0, 0]
@@ -136,6 +138,7 @@ final class CaptureWriter: @unchecked Sendable {
     }
 
     func drain(at elapsed: Double) {
+        var latestSound: Double?
         var levels: [Float] = []
         for (source, ring) in [(AudioSource.microphone, rings.mic), (.computer, rings.computer)] {
             var packet = MNTPacket(); var peak: Float = 0
@@ -168,6 +171,12 @@ final class CaptureWriter: @unchecked Sendable {
                             if (pausedAt.map { time >= $0 } ?? false) || pauses.contains(where: { time >= $0.0 && time < $0.1 }) { samples[i] = 0 }
                         }
                     }
+                    if silenceMonitor != nil && !fullyPaused {
+                        // -50 dBFS RMS in this mono packet. Use its capture time, not the disk write time.
+                        var rms: Float = 0
+                        vDSP_rmsqv(samples, 1, &rms, vDSP_Length(packetCount))
+                        if rms >= 0.00316228 { latestSound = max(latestSound ?? packetEnd, packetEnd) }
+                    }
                     if metersEnabled {
                         var packetPeak: Float = 0
                         vDSP_maxmgv(samples, 1, &packetPeak, vDSP_Length(packetCount))
@@ -187,6 +196,9 @@ final class CaptureWriter: @unchecked Sendable {
             }
             levels.append(peak)
         }
+        if failure == nil, silenceMonitor?.update(now: elapsed, latestSound: latestSound) == true {
+            onSilenceChanged?()
+        }
         if elapsed - lastSync >= 5 && !checkpointPending && failure == nil {
             checkpoint(at: elapsed)
         }
@@ -201,26 +213,34 @@ final class CaptureWriter: @unchecked Sendable {
             meterPeaks = [0, 0]
         }
     }
-    func stop(at time: Double) async throws -> [CaptureEvent] {
+    func stop(at time: Double, discarding: Bool = false) async throws -> [CaptureEvent] {
         timer?.cancel(); timer = nil
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                self.drain()
-                self.flushBatches()
-                let stopped = CaptureEvent(time: time, message: "Recording stopped.", kind: .stopped)
+                if discarding {
+                    self.batches.removeAll()
+                } else {
+                    self.drain()
+                    self.flushBatches()
+                }
+                let message = self.silenceMonitor?.didClaimExpiry == true
+                    ? "Stopped automatically after silence." : "Recording stopped."
+                let stopped = CaptureEvent(time: time, message: message, kind: .stopped)
                 let events = self.events + [stopped]
                 let drainError = self.failure
                 self.diskQueue.async {
                     var error = drainError ?? self.diskFailure
                     for handle in self.handles.values {
-                        do { try handle.synchronize() } catch let issue { error = error ?? issue }
+                        if !discarding {
+                            do { try handle.synchronize() } catch let issue { error = error ?? issue }
+                        }
                         do { try handle.close() } catch let issue { error = error ?? issue }
                     }
                     self.handles.removeAll()
-                    if error == nil {
+                    if !discarding && error == nil {
                         do { try self.journal?.append(stopped) } catch let issue { error = issue }
                     }
-                    do { try self.journal?.close() } catch let issue { error = error ?? issue }
+                    do { try self.journal?.close(synchronize: !discarding) } catch let issue { error = error ?? issue }
                     if let error { continuation.resume(throwing: error) }
                     else { continuation.resume(returning: events) }
                 }

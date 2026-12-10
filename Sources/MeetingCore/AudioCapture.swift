@@ -51,6 +51,8 @@ final class CaptureRings: @unchecked Sendable {
 @CaptureControl final class CaptureWorker {
     private let rings = CaptureRings()
     private var writer: CaptureWriter?
+    var silenceMonitor: RecordingSilenceMonitor?
+    var onSilenceChanged: (@Sendable () -> Void)?
     public var metersEnabled = false {
         didSet { if let writer { let enabled = metersEnabled; writer.queue.async { writer.metersEnabled = enabled; writer.meterPeaks = [0, 0] } } }
     }
@@ -150,6 +152,10 @@ final class CaptureRings: @unchecked Sendable {
         }
         outputDevice = AudioApplications.property(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, initial: AudioDeviceID(0))
         let writer = try CaptureWriter(rings: rings, folder: folder, startHost: startHost, session: session); self.writer = writer
+        if session != nil {
+            writer.silenceMonitor = silenceMonitor
+            writer.onSilenceChanged = onSilenceChanged
+        }
         writer.metersEnabled = metersEnabled
         discoveryDirty = true; lastDiscovery = -.infinity
         installDiscoveryListeners()
@@ -391,7 +397,7 @@ final class CaptureRings: @unchecked Sendable {
         }, "Install capture callback")
         try check(AudioDeviceStart(aggregateID, ioProc), "Start system audio")
     }
-    public func stop() async throws -> [CaptureEvent] {
+    public func stop(discarding: Bool = false) async throws -> [CaptureEvent] {
         guard running else { return [] }
         stoppedElapsed = elapsed; running = false; health.phase = .stopped
         monitor?.cancel(); monitor = nil
@@ -408,7 +414,7 @@ final class CaptureRings: @unchecked Sendable {
             if source == .microphone { diagnostics.microphone = detail } else { diagnostics.computer = detail }
         }
         let writer = self.writer; self.writer = nil
-        return try await writer?.stop(at: stoppedElapsed) ?? []
+        return try await writer?.stop(at: stoppedElapsed, discarding: discarding) ?? []
     }
     private func stopSystemAudio() {
         if aggregateID != 0 { _ = AudioDeviceStop(aggregateID, ioProc); if let ioProc { _ = AudioDeviceDestroyIOProcID(aggregateID, ioProc) }; _ = AudioHardwareDestroyAggregateDevice(aggregateID); aggregateID = 0 }

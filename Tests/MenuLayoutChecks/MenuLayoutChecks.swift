@@ -25,6 +25,8 @@ final class AppModel: ObservableObject {
     @Published var audioCheckRunning = false
     @Published var captureHealthText = "Microphone: Receiving audio · Computer: Receiving audio"
     func togglePause() {}
+    func confirmCancelRecording() {}
+    var deletingMeeting = false
     func quit() {}
     @Published var preparingRecording = false
     let audioLevels = AudioLevelState()

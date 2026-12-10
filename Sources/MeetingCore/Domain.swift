@@ -98,6 +98,11 @@ public struct AppSettings: Codable, Sendable {
     public var captureTarget: CaptureTarget?
     public var microphoneID = ""
     public var microphoneEnabled = true
+    private var silenceStopPreference: SilenceStopSettings?
+    public var silenceStop: SilenceStopSettings {
+        get { silenceStopPreference ?? SilenceStopSettings() }
+        set { silenceStopPreference = newValue }
+    }
     public var echoReduction = true
     public var retention: AudioRetentionPolicy = .afterDays(30)
     public var speech = SpeechSettings()
@@ -192,6 +197,7 @@ public struct MeetingSession: Codable, Identifiable, Sendable {
     public var analyses: [AnalysisKind: AnalysisResult] = [:]
     public var firstSuccessfulExport: Date?
     public var deletionRequestedAt: Date?
+    public var discardRequested: Bool?
     public var audioDeleted = false
     public var audioFingerprint: String?
     public var error: String?

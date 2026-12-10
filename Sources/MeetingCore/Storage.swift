@@ -52,37 +52,12 @@ public actor SessionStore {
         let record = recordURL(id)
         var session = try meetingDecoder.decode(MeetingSession.self, from: Data(contentsOf: record))
         guard session.id == id else { throw MeetingError.message("Meeting history identity does not match.") }
+        guard session.discardRequested != true else { throw MeetingError.message("Retry discarding this recording in Meetings.") }
         session.deletionRequestedAt = session.deletionRequestedAt ?? Date()
         session.queuedForProcessing = false
         try write(session)
         do {
-            let folder = URL(fileURLWithPath: session.folder).standardizedFileURL
-            guard session.folder.hasPrefix("/"), !session.stem.isEmpty,
-                  session.stem != ".", session.stem != "..", !session.stem.contains("/"),
-                  folder.resolvingSymlinksInPath() == folder else {
-                throw MeetingError.message("The meeting paths are unsafe or contain symbolic links.")
-            }
-            var directory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory), directory.boolValue else {
-                throw MeetingError.message("The meeting folder is unavailable. Reconnect it and retry deletion.")
-            }
-            let items = [session.markdownURL, session.audioURL, session.stagingURL, record]
-            // Validate all paths before moving any item. Never follow symbolic links.
-            var existing: [URL] = []
-            for item in items {
-                let attributes: [FileAttributeKey: Any]
-                do { attributes = try FileManager.default.attributesOfItem(atPath: item.path) }
-                catch let error as NSError where error.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { continue }
-                guard attributes[.type] as? FileAttributeType != .typeSymbolicLink,
-                      item.standardizedFileURL.resolvingSymlinksInPath() == item.standardizedFileURL else {
-                    throw MeetingError.message("A meeting item contains a symbolic link. Resolve it before retrying deletion.")
-                }
-                let expectedType: FileAttributeType = item == session.stagingURL ? .typeDirectory : .typeRegular
-                guard attributes[.type] as? FileAttributeType == expectedType else {
-                    throw MeetingError.message("A meeting item was replaced with an unexpected file type.")
-                }
-                existing.append(item)
-            }
+            let existing = try validatedMeetingFiles(session)
             for item in existing { try moveToTrash(item) }
             deletedIDs.insert(id)
         } catch {
@@ -91,6 +66,77 @@ public actor SessionStore {
             throw MeetingError.message(session.error!)
         }
     }
+    /// Persist the user's decision before waiting for capture to close its files.
+    public func requestRecordingDiscard(_ id: UUID) throws {
+        var session = try meetingDecoder.decode(MeetingSession.self, from: Data(contentsOf: recordURL(id)))
+        guard session.id == id, session.status == .recording, session.firstSuccessfulExport == nil,
+              session.audioFingerprint == nil, session.deletionRequestedAt == nil else {
+            throw MeetingError.message("Only the current unfinished recording can be discarded.")
+        }
+        session.discardRequested = true
+        session.deletionRequestedAt = Date()
+        session.queuedForProcessing = false
+        try write(session)
+    }
+
+    /// Called only after capture has closed, or when retrying a persisted discard.
+    public func finishRecordingDiscard(_ id: UUID) throws {
+        let session = try meetingDecoder.decode(MeetingSession.self, from: Data(contentsOf: recordURL(id)))
+        guard session.id == id, session.discardRequested == true, session.deletionRequestedAt != nil,
+              session.status == .recording, session.audioFingerprint == nil, session.firstSuccessfulExport == nil else {
+            throw MeetingError.message("This meeting has no pending recording discard.")
+        }
+        let existing = Set(try validatedMeetingFiles(session))
+        // Recheck the reserved documents before permanent removal, including on retry.
+        if existing.contains(session.markdownURL) {
+            let text = try String(contentsOf: session.markdownURL, encoding: .utf8)
+            guard text.components(separatedBy: "\n").contains("meeting_id: \"\(id.uuidString)\"") else {
+                throw MeetingError.message("The reserved Markdown was replaced. Move it out of the meeting folder and retry.")
+            }
+        }
+        if existing.contains(session.audioURL) {
+            guard try session.audioURL.resourceValues(forKeys: [.fileSizeKey]).fileSize == 0 else {
+                throw MeetingError.message("The reserved audio file was replaced. Move it out of the meeting folder and retry.")
+            }
+        }
+        for item in [session.stagingURL, session.audioURL, session.markdownURL, recordURL(id)] where existing.contains(item) {
+            try FileManager.default.removeItem(at: item)
+        }
+        deletedIDs.insert(id)
+    }
+
+    private func validatedMeetingFiles(_ session: MeetingSession) throws -> [URL] {
+        let record = recordURL(session.id)
+        let folder = URL(fileURLWithPath: session.folder).standardizedFileURL
+        guard session.folder.hasPrefix("/"), !session.stem.isEmpty,
+              session.stem != ".", session.stem != "..", !session.stem.contains("/"),
+              folder.resolvingSymlinksInPath() == folder else {
+            throw MeetingError.message("The meeting paths are unsafe or contain symbolic links.")
+        }
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory), directory.boolValue else {
+            throw MeetingError.message("The meeting folder is unavailable. Reconnect it and retry deletion.")
+        }
+        let items = [session.markdownURL, session.audioURL, session.stagingURL, record]
+        // Validate all paths before moving any item. Never follow symbolic links.
+        var existing: [URL] = []
+        for item in items {
+            let attributes: [FileAttributeKey: Any]
+            do { attributes = try FileManager.default.attributesOfItem(atPath: item.path) }
+            catch let error as NSError where error.domain == NSCocoaErrorDomain && [NSFileNoSuchFileError, NSFileReadNoSuchFileError].contains(error.code) { continue }
+            guard attributes[.type] as? FileAttributeType != .typeSymbolicLink,
+                  item.standardizedFileURL.resolvingSymlinksInPath() == item.standardizedFileURL else {
+                throw MeetingError.message("A meeting item contains a symbolic link. Resolve it before retrying deletion.")
+            }
+            let expectedType: FileAttributeType = item == session.stagingURL ? .typeDirectory : .typeRegular
+            guard attributes[.type] as? FileAttributeType == expectedType else {
+                throw MeetingError.message("A meeting item was replaced with an unexpected file type.")
+            }
+            existing.append(item)
+        }
+        return existing
+    }
+
     public func load() throws -> [MeetingSession] {
         try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "json" }.map { try meetingDecoder.decode(MeetingSession.self, from: Data(contentsOf: $0)) }.sorted { $0.startedAt > $1.startedAt }

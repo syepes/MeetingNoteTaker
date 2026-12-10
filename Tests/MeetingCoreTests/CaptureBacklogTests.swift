@@ -51,6 +51,7 @@ final class CaptureBacklogTests: XCTestCase {
         let meters = expectation(description: "meter updates during stall")
         meters.expectedFulfillmentCount = 5
         meters.assertForOverFulfill = false
+        writer.silenceMonitor = RecordingSilenceMonitor(settings: .init())
         writer.metersEnabled = true
         writer.onUpdate = { mic, computer, error in
             if mic > 0 && computer > 0 { meters.fulfill() }
@@ -104,16 +105,39 @@ final class CaptureBacklogTests: XCTestCase {
     func testSteadyCaptureReducesAudioWritesByAtLeast75Percent() async throws {
         let (_, writer) = try fixture()
         let ticks = 45
+        writer.silenceMonitor = RecordingSilenceMonitor(settings: .init())
+        var drainCPU: UInt64 = 0
         // Drive the same 30 ms cadence independently of window-server and runner load.
         for tick in 0..<ticks {
             push(writer, tick: tick)
-            writer.queue.sync { writer.drain(at: Double(tick + 1) * 0.03) }
+            writer.queue.sync {
+                let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                writer.drain(at: Double(tick + 1) * 0.03)
+                drainCPU += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - start
+            }
         }
         _ = try await writer.stop(at: Double(ticks) * 0.03)
         let unbatchedWrites = ticks * 2
         XCTAssertGreaterThan(writer.audioWriteCount, 0)
         XCTAssertLessThanOrEqual(writer.audioWriteCount, unbatchedWrites / 4)
+        print("CAPTURE_DRAIN fixture_seconds=\(Double(ticks) * 0.03) drain_thread_cpu_ms=\(Double(drainCPU) / 1e6)")
         print("CAPTURE_BATCH baseline_writes=\(unbatchedWrites) batched_writes=\(writer.audioWriteCount)")
+    }
+
+    func testDiscardClosesWriterWithoutFlushingUnsubmittedAudio() async throws {
+        let (session, writer) = try fixture()
+        push(writer, tick: 0)
+        writer.queue.sync { writer.drain(at: 0.03) }
+        push(writer, tick: 1)
+
+        _ = try await writer.stop(at: 0.06, discarding: true)
+
+        XCTAssertEqual(writer.audioWriteCount, 0)
+        for source in AudioSource.allCases {
+            let url = session.stagingURL.appendingPathComponent(source.rawValue + ".packets")
+            XCTAssertTrue(try Data(contentsOf: url).isEmpty)
+        }
+        XCTAssertTrue(try CaptureEventJournal.replay(session.stagingURL).isEmpty)
     }
 
     func testOverflowReportsOnceAndPreservesBufferedPrefix() async throws {

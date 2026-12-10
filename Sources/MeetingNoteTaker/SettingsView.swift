@@ -25,6 +25,7 @@ struct SettingsView: View {
     }
 }
 struct GeneralSettings: View {
+    @State private var durationInMinutes = true
     @EnvironmentObject var model: AppModel
     var body: some View {
         Form {
@@ -44,6 +45,26 @@ struct GeneralSettings: View {
                 }
                 Button("Refresh microphones", action: model.refreshMicrophones)
                 Toggle("Record microphone", isOn: Binding(get: { model.settings.microphoneEnabled }, set: model.setMicrophone))
+                Toggle("Stop recording after silence", isOn: $model.settings.silenceStop.enabled)
+                if model.settings.silenceStop.enabled {
+                    LabeledContent("Silence duration") {
+                        TextField("Duration", value: Binding(
+                            get: { model.settings.silenceStop.interval / (durationInMinutes ? 60 : 1) },
+                            set: { value in
+                                let seconds = value * (durationInMinutes ? 60 : 1)
+                                if seconds.isFinite { model.settings.silenceStop.seconds = max(10, seconds.rounded()) }
+                            }), format: .number)
+                            .labelsHidden()
+                            .frame(width: 68)
+                            .accessibilityLabel("Silence duration")
+                        Picker("Duration unit", selection: $durationInMinutes) {
+                            Text("minutes").tag(true)
+                            Text("seconds").tag(false)
+                        }.labelsHidden().fixedSize()
+                    }
+                    Text("Starts after the first sound. Sound on either channel resets the timer. Minimum 10 seconds. Applies to the next recording.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Behavior") {
                 Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: model.setLogin))

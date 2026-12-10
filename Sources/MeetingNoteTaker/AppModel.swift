@@ -45,6 +45,7 @@ final class AppModel: ObservableObject {
     let store: SessionStore
     let modelManager: ModelManager
     let pipeline = MeetingPipeline()
+    private let silenceWarning = RecordingSilenceWarning()
     private var capture: CoreAudioCapture?
     private let coordinator = ProcessingCoordinator()
     private var job: Task<Void,Never>? { get { coordinator.task } set { coordinator.task = newValue } }
@@ -272,7 +273,22 @@ final class AppModel: ObservableObject {
                     session.analysisPending = session.promptSnapshot?.map(\.kind) ?? []
                 }
                 try await store.save(session)
-                let capture = CoreAudioCapture(); self.capture = capture
+                let capture = CoreAudioCapture(silenceStop: recordingSettings.silenceStop)
+                self.capture = capture
+                let sessionID = session.id
+                capture.onSilenceChanged = { [weak self, weak capture] in
+                    guard let self, let capture, self.recording?.id == sessionID else { return }
+                    switch capture.silenceState {
+                    case .listening: self.silenceWarning.dismiss()
+                    case .warning:
+                        self.silenceWarning.show { [weak self, weak capture] in
+                            guard self?.recording?.id == sessionID else { return }
+                            capture?.keepRecording()
+                        }
+                    case .expired:
+                        if capture.claimSilenceExpiry() { self.stopRecording() }
+                    }
+                }
                 capture.microphoneEnabled = recordingSettings.microphoneEnabled
                 capture.metersEnabled = recordingMetersVisible
                 capture.onLevels = { [weak self] mic, computer in self?.audioLevels.update(microphone: mic, computer: computer) }
@@ -294,12 +310,61 @@ final class AppModel: ObservableObject {
                 session.captureStartedAt = capture.wallStart; try await store.save(session)
                 recording = session; recordingPaused = false; startedAt = capture.wallStart; progress = capture.health.summary; working = false
                 if let failure = capture.fatalError { error = failure; stopRecording(interrupted: true) }
+                else { capture.onSilenceChanged?() }
                 await reload()
             } catch { self.error = error.localizedDescription; self.capture = nil; working = false; await reload() }
         }
     }
+    private var confirmingDiscard = false
+
+    func confirmCancelRecording() {
+        guard let session = recording, !confirmingDiscard else { return }
+        confirmingDiscard = true
+        defer { confirmingDiscard = false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Discard this recording?"
+        alert.informativeText = "The audio, Markdown and recovery files for “\(session.stem)” will be permanently deleted."
+        let keep = alert.addButton(withTitle: "Keep Recording")
+        keep.keyEquivalent = "\r"
+        alert.addButton(withTitle: "Discard Recording").hasDestructiveAction = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertSecondButtonReturn, recording?.id == session.id, let capture else { return }
+
+        silenceWarning.dismiss()
+        _ = coordinator.begin() // Invalidate queued health and failure callbacks for this recording.
+        deletingMeeting = true
+        recording = nil
+        recordingPaused = false
+        startedAt = nil
+        working = true
+        progress = "Discarding recording…"
+        error = nil
+        job = Task {
+            // Stop hardware immediately. Even a failed final flush closes the capture files.
+            async let stopped: Void = capture.discard()
+            do {
+                try await store.requestRecordingDiscard(session.id)
+                await stopped
+                try await store.finishRecordingDiscard(session.id)
+                progress = "Recording discarded"
+            } catch {
+                await stopped
+                self.error = "Recording discard incomplete: " + error.localizedDescription
+                progress = "Discard incomplete — check Meetings"
+            }
+            self.capture = nil
+            audioLevels.update(microphone: 0, computer: 0)
+            await reload()
+            deletingMeeting = false
+            working = false
+            resumeQueuedWork()
+        }
+    }
+
     func stopRecording(interrupted: Bool = false) {
         guard var session = recording, let capture else { return }
+        silenceWarning.dismiss()
         let token = coordinator.begin()
         recording = nil; recordingPaused = false; startedAt = nil; working = true; progress = "Saving audio…"
         job = Task {
@@ -436,6 +501,7 @@ final class AppModel: ObservableObject {
         }
     }
     func cancelWork() {
+        guard !deletingMeeting else { return }
         let cancelled = job; let id = busyID; let token = coordinator.id
         memoryPausedJob = false
         cancelled?.cancel()
@@ -463,6 +529,10 @@ final class AppModel: ObservableObject {
     }
     func savePromptToggles() { /* Saved with the profile through Save Settings. */ }
     private func recover() async {
+        for session in sessions where session.discardRequested == true && recording?.id != session.id && !deletingMeeting {
+            do { try await store.finishRecordingDiscard(session.id) }
+            catch { self.error = "Could not finish discarding “\(session.stem)”. Retry in Meetings. " + error.localizedDescription }
+        }
         for var session in sessions where session.deletionRequestedAt == nil {
             if session.status == .recording { session.status = .interrupted; session.error = "Recording was interrupted. Recover the saved audio from the meeting list."; try? await store.save(session) }
             else if session.status == .transcribing { session.status = .recorded; session.error = "Transcription was interrupted; resuming the saved job."; session.queuedForProcessing = true; try? await store.save(session) }
@@ -496,13 +566,16 @@ final class AppModel: ObservableObject {
         !deletingMeeting && !working && recording == nil && !preparingRecording && !audioCheckRunning
     }
     func deleteMeeting(_ id: UUID) async -> Bool {
-        guard canDeleteMeeting, sessions.contains(where: { $0.id == id }) else { return false }
+        guard canDeleteMeeting, let session = sessions.first(where: { $0.id == id }) else { return false }
         deletingMeeting = true
         defer { deletingMeeting = false; resumeQueuedWork() }
-        await playback.releaseAndWait(); error = nil; progress = "Moving meeting to Trash…"
+        await playback.releaseAndWait(); error = nil
+        let discarding = session.discardRequested == true
+        progress = discarding ? "Discarding recording…" : "Moving meeting to Trash…"
         do {
-            try await store.trashMeeting(id)
-            await reload(); preview = ""; progress = "Meeting moved to Trash"
+            if discarding { try await store.finishRecordingDiscard(id) }
+            else { try await store.trashMeeting(id) }
+            await reload(); preview = ""; progress = discarding ? "Recording discarded" : "Meeting moved to Trash"
             return true
         } catch {
             self.error = error.localizedDescription

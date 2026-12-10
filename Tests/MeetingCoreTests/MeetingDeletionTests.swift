@@ -93,3 +93,48 @@ final class MeetingDeletionTests: XCTestCase {
         XCTAssertNil(loaded.deletionRequestedAt)
     }
 }
+
+extension MeetingDeletionTests {
+    func testDiscardRemovesEntireRecordingAndRejectsLateSaves() async throws {
+        let (store, session, root) = try await fixture()
+        let other = Data("keep".utf8)
+        let unrelated = session.markdownURL.deletingLastPathComponent().appendingPathComponent("other.md")
+        try other.write(to: unrelated)
+        try other.write(to: session.stagingURL.appendingPathComponent("computer.packets"))
+        try other.write(to: session.stagingURL.appendingPathComponent("capture-events.jsonl"))
+        try await store.requestRecordingDiscard(session.id)
+        let restarted = try SessionStore(root: root.appendingPathComponent("history"))
+        let pending = try await restarted.load().first
+        XCTAssertEqual(pending?.discardRequested, true)
+        XCTAssertNotNil(pending?.deletionRequestedAt)
+        XCTAssertEqual(pending?.queuedForProcessing, false)
+        do { try await restarted.save(session); XCTFail("Pending discard must survive late saves") } catch { }
+        try await restarted.finishRecordingDiscard(session.id)
+        for url in [session.markdownURL, session.audioURL, session.stagingURL] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+        let history = try await restarted.load()
+        XCTAssertTrue(history.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: unrelated), other)
+        do { try await restarted.save(session); XCTFail("Cancelled recording must stay deleted") } catch { }
+    }
+
+    func testDiscardRejectsCompletedMeetingsAndReplacedAudio() async throws {
+        let (store, session, _) = try await fixture()
+        var completed = session
+        completed.status = .complete
+        try await store.save(completed)
+        do { try await store.requestRecordingDiscard(session.id); XCTFail("Only active recordings may be discarded") } catch { }
+        try await store.save(session)
+        try await store.requestRecordingDiscard(session.id)
+        let replacement = Data("another file".utf8)
+        try replacement.write(to: session.audioURL)
+        do { try await store.finishRecordingDiscard(session.id); XCTFail("Replaced audio must survive") } catch { }
+        XCTAssertEqual(try Data(contentsOf: session.audioURL), replacement)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: session.stagingURL.path))
+        try FileManager.default.removeItem(at: session.audioURL)
+        try await store.finishRecordingDiscard(session.id)
+        let history = try await store.load()
+        XCTAssertTrue(history.isEmpty)
+    }
+}

@@ -34,6 +34,9 @@ struct MenuPanel: View {
                     Button(action: model.togglePause) {
                         menuLabel(model.recordingPaused ? "Resume recording" : "Pause recording", symbol: model.recordingPaused ? "play.circle" : "pause.circle", shortcut: "⇧⌘P")
                     }.keyboardShortcut("p", modifiers: [.command, .shift])
+                    Button(action: model.confirmCancelRecording) {
+                        menuLabel("Cancel recording…", symbol: "xmark.circle")
+                    }
                     Toggle("Record microphone", isOn: Binding(
                         get: { model.settings.microphoneEnabled }, set: model.setMicrophone
                     ))
@@ -44,7 +47,7 @@ struct MenuPanel: View {
                     .help("Meeting-app mute does not mute this recorder.")
                 }
 
-                if model.working {
+                if model.working && !model.deletingMeeting {
                     Button(action: model.cancelWork) {
                         menuLabel("Cancel processing", shortcut: "⌘.")
                     }

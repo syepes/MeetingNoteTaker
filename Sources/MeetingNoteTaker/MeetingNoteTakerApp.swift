@@ -85,6 +85,11 @@ struct MeetingList: View {
                 }
                 .help(model.recording == nil ? "Start recording" : "Stop recording")
                 .disabled(model.deletingMeeting)
+                if model.recording != nil {
+                    Button(action: model.confirmCancelRecording) {
+                        Label("Cancel recording…", systemImage: "xmark.circle")
+                    }.help("Cancel and discard the current recording")
+                }
             }
         } detail: {
             if let session = current {
@@ -108,11 +113,11 @@ struct MeetingList: View {
                         .accessibilityLabel("Copy Markdown path")
                         Button { NSWorkspace.shared.activateFileViewerSelecting([session.markdownURL]) } label: { Image(systemName: "folder") }
                         Button { deletionCandidate = session } label: {
-                            Label(session.deletionRequestedAt == nil ? "Delete Meeting…" : "Retry deletion…", systemImage: "trash")
+                            Label(session.discardRequested == true ? "Retry discard…" : (session.deletionRequestedAt == nil ? "Delete Meeting…" : "Retry deletion…"), systemImage: "trash")
                         }
                         .labelStyle(.iconOnly)
-                        .help(session.deletionRequestedAt == nil ? "Delete Meeting…" : "Retry deletion…")
-                        .accessibilityLabel(session.deletionRequestedAt == nil ? "Delete Meeting…" : "Retry deletion…")
+                        .help(session.discardRequested == true ? "Retry discard…" : (session.deletionRequestedAt == nil ? "Delete Meeting…" : "Retry deletion…"))
+                        .accessibilityLabel(session.discardRequested == true ? "Retry discard…" : (session.deletionRequestedAt == nil ? "Delete Meeting…" : "Retry deletion…"))
                         .disabled(!model.canDeleteMeeting)
 
                     }
@@ -177,9 +182,9 @@ struct MeetingList: View {
                 searchMatches = result.ids; unreadableSearchFiles = result.unreadableFiles; searching = false
             } catch { if !Task.isCancelled { searching = false } }
         }
-        .alert("Move meeting to Trash?", isPresented: Binding(get: { deletionCandidate != nil }, set: { if !$0 { deletionCandidate = nil } }), presenting: deletionCandidate) { candidate in
+        .alert(deletionCandidate?.discardRequested == true ? "Finish discarding this recording?" : "Move meeting to Trash?", isPresented: Binding(get: { deletionCandidate != nil }, set: { if !$0 { deletionCandidate = nil } }), presenting: deletionCandidate) { candidate in
             Button("Cancel", role: .cancel) { deletionCandidate = nil }.keyboardShortcut(.defaultAction)
-            Button("Move to Trash", role: .destructive) {
+            Button(candidate.discardRequested == true ? "Discard Recording" : "Move to Trash", role: .destructive) {
                 deletionCandidate = nil
                 Task {
                     if await model.deleteMeeting(candidate.id), selected == candidate.id {
@@ -188,10 +193,16 @@ struct MeetingList: View {
                 }
             }.disabled(!model.canDeleteMeeting)
         } message: { candidate in
-            Text("“\(candidate.stem)” and its transcript, personal notes, analyses, audio, recovery files and meeting history will move to macOS Trash.")
+            Text(candidate.discardRequested == true ? "Any remaining files for “\(candidate.stem)” will be permanently deleted." : "“\(candidate.stem)” and its transcript, personal notes, analyses, audio, recovery files and meeting history will move to macOS Trash.")
         }
         .onChange(of: playbackSelection, initial: true) { _, selection in if playbackWindowOpen { model.playback.select(selection) } }
-        .onChange(of: model.documentUpdateID) { _, _ in if playbackWindowOpen { model.playback.select(playbackSelection) } }
+        .onChange(of: model.documentUpdateID) { _, _ in
+            if selected != nil && current == nil {
+                selected = nil
+                documentReader.clear()
+            }
+            if playbackWindowOpen { model.playback.select(playbackSelection) }
+        }
         .onDisappear { playbackWindowOpen = false; model.playback.release() }
         .background(MeetingPlaybackWindowLifecycle(opened: {
             playbackWindowOpen = true; model.playback.select(playbackSelection)

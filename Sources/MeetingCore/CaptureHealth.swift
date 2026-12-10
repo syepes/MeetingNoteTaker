@@ -56,7 +56,10 @@ public final class CaptureEventJournal {
         var data = try encoder.encode(event); data.append(10); try handle.write(contentsOf: data)
         if synchronize { try handle.synchronize() }
     }
-    public func close() throws { try handle.synchronize(); try handle.close() }
+    public func close(synchronize: Bool = true) throws {
+        if synchronize { try handle.synchronize() }
+        try handle.close()
+    }
     public static func replay(_ directory: URL) throws -> [CaptureEvent] {
         let url = directory.appendingPathComponent("capture-events.jsonl")
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }
